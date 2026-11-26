@@ -16,6 +16,7 @@ from sklearn.metrics import roc_auc_score
 from train_sapphire_CLIPLoRABase import BasicInfo
 from train_sapphire_TASCBase import TASCBaseTrainer, TASCBase
 from train_sapphire_TASCBase import get_prototypes, get_entropy, unravel_indices
+from sapphire.train.tes_unida import train_tes_unida
 
 from sapphire.datasets import *
 from sapphire.models import *
@@ -29,6 +30,12 @@ class TASCTrainer(TASCBaseTrainer):
 
     def build_model(self):
         self.model = TASC(self.info)
+
+    def train(self):
+        tes_cfg = self.info.conf.method_args.get('TES')
+        if tes_cfg is not None and tes_cfg.get('enabled', False):
+            train_tes_unida(self)
+        super().train()
 
 
     def test(self, iter_num):

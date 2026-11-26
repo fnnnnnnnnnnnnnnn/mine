@@ -32,6 +32,25 @@ method_args:
   templates_sampling_rate: 1.0
   templates_type: ensemble
 
+  # Optional GET TES stage one, trained before the original TASC search/refinement.
+  TES:
+    enabled: true
+    steps: 1000
+    num_words: 7
+    word_dropout: 0.2
+    lr: 0.001
+    momentum: 0.9
+    weight_decay: 0.0005
+    align_temperature: 0.07
+    temperature: 0.02
+    top_k: 20
+    confidence_floor: 0.1
+    pseudo_confidence: 0.8
+    pseudo_min_weight: 0.2
+    source_loss_weight: 1.0
+    target_loss_weight: 1.0
+    log_interval: 100
+
   TASC:
     num_clusters_dict:
       office: 100

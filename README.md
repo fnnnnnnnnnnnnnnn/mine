@@ -112,6 +112,14 @@ pip install mmcls==0.25.0
 
 ### Training
 
+**GET TES stage one for UniDA**
+
+`configs/unida.yaml` enables an optional TES pretraining stage with `method_args.TES.enabled: true`. Run the usual `python train_sapphire.py --cfg configs/unida.yaml` command. The stage runs before TASC's noun search and saves `tes_unida.pt` in the run output directory. Reproduction configurations without a `TES` section retain the original TASC behavior.
+
+The stage reuses TASC's frozen CLIP image and text encoders and trains only GET's linear image-to-pseudo-token projector. It aligns pseudo text features with image features for two views of source and target images. Real source class text anchors average five domain agnostic prompts (`photo`, `image`, `sketch`, `art painting`, `clipart`). Source distillation uses class-wise transferability weights estimated from the top-K target zero-shot probabilities. Target distillation uses only high-confidence target samples whose predicted source class has sufficient transferability. Both branches use GET's text-anchor cross entropy plus feature MSE. Target labels in the dataset are never read by this stage.
+
+The confidence and weight thresholds are heuristics: they cannot prove that a target sample belongs to a shared class. The saved checkpoint contains the TES projector, prompt list, source class order and class weights. The existing TASC refinement stage does not consume TES features; this integration implements GET's **first stage** only. Adjust `pseudo_confidence`, `pseudo_min_weight`, `confidence_floor`, and `top_k` for each dataset if the log shows too few selected target samples.
+
 **Custom settings**
 
  1. Modify the configuration file `./configs/unida.yaml` to the task you want to reproduce.
