@@ -50,5 +50,6 @@ draw/
 # Python env
 python_pkg
 env_python_pkg.txt
+./data
 
 
