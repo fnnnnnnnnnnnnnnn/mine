@@ -16,7 +16,8 @@ from sklearn.metrics import roc_auc_score
 from train_sapphire_CLIPLoRABase import BasicInfo
 from train_sapphire_TASCBase import TASCBaseTrainer, TASCBase
 from train_sapphire_TASCBase import get_prototypes, get_entropy, unravel_indices
-from sapphire.train.tes_unida import train_tes_unida
+from sapphire.train.tes_unida import train_tes_unida, load_tes_features
+from sapphire.train.tes_semantic_search import tes_semantic_search
 
 from sapphire.datasets import *
 from sapphire.models import *
@@ -34,7 +35,7 @@ class TASCTrainer(TASCBaseTrainer):
     def train(self):
         tes_cfg = self.info.conf.method_args.get('TES')
         if tes_cfg is not None and tes_cfg.get('enabled', False):
-            train_tes_unida(self)
+            self.model.tes_checkpoint = train_tes_unida(self)
         super().train()
 
 
@@ -63,12 +64,13 @@ class TASCTrainer(TASCBaseTrainer):
             predict_labels = torch.cat(all_results["predict_labels_without_unknown"])
             predict_labels_without_unknown = copy.deepcopy(predict_labels)
             known_scores = (known_scores - known_scores.min()) / \
-                           (known_scores.max() - known_scores.min())
+                           (known_scores.max() - known_scores.min()).clamp_min(1e-12)
 
             ## Determine the threshold to detect unknown samples
             weights_init = np.array([self.model.estimated_shared, \
                                     self.model.num_clusters - \
                                     self.model.estimated_shared])
+            weights_init = np.maximum(weights_init, 1e-3)
             weights_init = weights_init / weights_init.sum()
 
             thr = gmm_threshold(known_scores, 
@@ -183,13 +185,31 @@ class TASC(TASCBase):
 
         ## get features of all nouns in WordNet
         all_nouns_features = self.get_all_nouns_features()
+        if self.info.dataset_name == 'domainnet':
+            # DomainNet's target category names are unavailable in the dataset list.
+            self.classnames_split['target'] = ['none']
+            self.classnames_split['target_private'] = ['none']
+
+        if self.TASC.get('search_mode', 'greedy') == 'tes':
+            checkpoint = getattr(self, 'tes_checkpoint', None)
+            if checkpoint is None:
+                checkpoint = self.method_args.get('TES', {}).get('checkpoint')
+            if checkpoint is None:
+                raise ValueError("TASC TES search requires TES.enabled or TES.checkpoint")
+            pseudo_text_features, _ = load_tes_features(
+                self, checkpoint, target_features,
+                batch_size=self.TASC.tes_search.feature_batch_size)
+            (self.nouns_iter, self.S_iter, self.r_iter,
+             self.num_clusters, self.estimated_shared) = tes_semantic_search(
+                target_features, pseudo_text_features,
+                source_text_features, self.classnames_split['source'],
+                all_nouns_features, self.nouns_np,
+                self.TASC.tes_search, self.lambda_dict,
+                metric_temp=self.metric_temp, log_dir=self.info.log_dir)
+            return self._finish_discrete_optimization(target_features, target_gt_labels)
 
         ## Select better nouns by Greedy Search
         print(f"inner: {n_inner}, K_s: {K_s}")
-        if self.info.dataset_name == 'domainnet':  # just to keep the code robust
-            self.classnames_split['target'] = ['none']
-            self.classnames_split['target_private'] = ['none']
-        
         ## Execute the greedy search
         (self.nouns_iter, self.S_iter, self.r_iter, 
         self.num_clusters, self.estimated_shared) = \
@@ -210,6 +230,10 @@ class TASC(TASCBase):
                           K_beam=self.TASC.K_beam,
                           lambda_dict=self.lambda_dict,
                           n_keep_status=self.n_keep_status)
+        return self._finish_discrete_optimization(target_features, target_gt_labels)
+
+
+    def _finish_discrete_optimization(self, target_features, target_gt_labels):
         nouns_matched, nouns_features_matched = \
             self.nouns_iter[self.r_iter.cpu().numpy()], self.S_iter[self.r_iter]
 
@@ -223,7 +247,7 @@ class TASC(TASCBase):
                         gt_labels=target_gt_labels, 
                         verbose=True)
         print("")
-        self.info.logger.info(f"greedy searching, done")
+        self.info.logger.info("semantic-center search, done")
         self.to(self.device)
         # evaluate gt classnames
         self.info.logger.info(f"evaluate gt classnames")
@@ -315,7 +339,7 @@ class TASC(TASCBase):
         self.t2s_ent = (-self.t2s_prob*self.t2s_prob.log()).sum(dim=1).squeeze()
         self.t2s_ent /= log(self.t2s_prob.size(1))
         self.s2t_ent = (-self.s2t_prob*self.s2t_prob.log()).sum(dim=1).squeeze()
-        self.s2t_ent /= log(self.s2t_prob.size(1))
+        self.s2t_ent /= max(log(self.s2t_prob.size(1)), 1e-12)
 
         torch.cuda.empty_cache()
 

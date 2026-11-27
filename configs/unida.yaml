@@ -35,6 +35,7 @@ method_args:
   # Optional GET TES stage one, trained before the original TASC search/refinement.
   TES:
     enabled: true
+    checkpoint: null  # Optional existing tes_unida.pt when enabled is false.
     steps: 1000
     num_words: 7
     word_dropout: 0.2
@@ -52,6 +53,19 @@ method_args:
     log_interval: 100
 
   TASC:
+    search_mode: tes  # tes: TES-guided voting/pruning; greedy: original TASC search
+    tes_search:
+      feature_batch_size: 128
+      source_similarity: 0.30
+      source_min_samples: 3
+      source_min_fraction: 0.001
+      unknown_similarity: 0.30
+      votes_per_image: 5
+      candidate_pool: 150
+      min_wordnet_depth: 5
+      text_nms_similarity: 0.85
+      max_metric_samples: 5000
+      pseudo_metric_weight: 0.5
     num_clusters_dict:
       office: 100
       officehome: 100

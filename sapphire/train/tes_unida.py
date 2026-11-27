@@ -208,3 +208,19 @@ def train_tes_unida(trainer):
                 'source_classnames': source_names, 'num_words': cfg.num_words,
                 'prompts': DEFAULT_PROMPTS, 'steps': cfg.steps}, checkpoint)
     trainer.info.logger.info("Saved TES stage-one checkpoint to %s", checkpoint)
+    return checkpoint
+
+
+@torch.no_grad()
+def load_tes_features(model, checkpoint, image_features, batch_size=128):
+    """Generate target pseudo text from a saved TES projector and cached images."""
+    state = torch.load(checkpoint, map_location='cpu')
+    if list(state['source_classnames']) != list(model.classnames_split['source']):
+        raise ValueError("TES checkpoint source classes differ from this TASC task")
+    tes = TextEmbeddingSynthesizer(model, state['num_words'], word_dropout=0).to(model.device)
+    tes.projector.load_state_dict(state['projector'])
+    tes.eval()
+    outputs = []
+    for features in image_features.split(batch_size):
+        outputs.append(tes(features.to(model.device)).detach())
+    return torch.cat(outputs), state
