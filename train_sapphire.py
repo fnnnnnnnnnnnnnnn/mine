@@ -12,6 +12,7 @@ import easydict
 parser = argparse.ArgumentParser(description="config")
 parser.add_argument('--cfg', type=str, required=True, default="configs/unida.yaml", help="Relative path of config file, such as 'configs/unida.yaml'")
 parser.add_argument('--gpu', default=None, help="Overwrite the specified gpu device in `--cfg`")
+parser.add_argument('--seed', type=int, default=None, help="Set the random seed and enable seeding, overriding `control.seed` in `--cfg`")
 args = parser.parse_args()
 
 # path
@@ -68,14 +69,18 @@ if __name__ == '__main__':
 
     split_str = '_{}-{}-{}_{}'.format(shared, source_private, target_private, conf.method)
 
-    # seed
-    if conf.control.seed.flag == True:
-        SEED = conf.control.seed.seed
-        torch.manual_seed(SEED)
-        torch.cuda.manual_seed(SEED)
-        np.random.seed(SEED)
-        random.seed(SEED)
+    # Seed before building the model and data loaders.
+    if args.seed is not None or conf.control.seed.flag:
+        seed = args.seed if args.seed is not None else int(conf.control.seed.seed)
+        conf.control.seed.flag = True
+        conf.control.seed.seed = seed
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
         torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        print(f"Random seed: {seed}")
 
     # Tensorboard writer
     print("Build writer and copy source code")
@@ -91,7 +96,14 @@ if __name__ == '__main__':
     # copy source code and configs to logdir
     if not os.path.exists(logdir+'/config'):
         os.makedirs(logdir+'/config')
-    shutil.copy(config_file, logdir+'/config/conf.yaml')
+    if args.seed is None:
+        shutil.copy(config_file, logdir+'/config/conf.yaml')
+    else:
+        with open(config_file) as source:
+            effective_config = yaml.safe_load(source)
+        effective_config['control']['seed'] = {'flag': True, 'seed': seed}
+        with open(logdir+'/config/conf.yaml', 'w') as destination:
+            yaml.safe_dump(effective_config, destination, sort_keys=False)
     shutil.copytree('./sapphire', logdir+'/code/sapphire')
     base_files = [filename for filename in os.listdir('.') 
                   if os.path.isfile(filename)] #and "Base" in filename]

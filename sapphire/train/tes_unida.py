@@ -84,8 +84,8 @@ class TextEmbeddingSynthesizer(nn.Module):
         if num_words < 1 or num_words + 2 > self.context_length:
             raise ValueError("TES num_words must fit the CLIP text context")
         empty = clip.tokenize("")[0]
-        self.register_buffer('sot_id', empty[0].clone())
-        self.register_buffer('eot_id', empty[1].clone())
+        self.register_buffer('sot_id', empty[0].long())
+        self.register_buffer('eot_id', empty[1].long())
 
     def forward(self, image_features):
         batch_size = image_features.shape[0]

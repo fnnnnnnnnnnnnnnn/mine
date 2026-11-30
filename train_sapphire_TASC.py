@@ -17,7 +17,7 @@ from train_sapphire_CLIPLoRABase import BasicInfo
 from train_sapphire_TASCBase import TASCBaseTrainer, TASCBase
 from train_sapphire_TASCBase import get_prototypes, get_entropy, unravel_indices
 from sapphire.train.tes_unida import train_tes_unida, load_tes_features
-from sapphire.train.tes_semantic_search import tes_semantic_search
+from sapphire.train.tes_semantic_search import tes_semantic_search as run_tes_semantic_search
 
 from sapphire.datasets import *
 from sapphire.models import *
@@ -200,7 +200,7 @@ class TASC(TASCBase):
                 self, checkpoint, target_features,
                 batch_size=self.TASC.tes_search.feature_batch_size)
             (self.nouns_iter, self.S_iter, self.r_iter,
-             self.num_clusters, self.estimated_shared) = tes_semantic_search(
+             self.num_clusters, self.estimated_shared) = run_tes_semantic_search(
                 target_features, pseudo_text_features,
                 source_text_features, self.classnames_split['source'],
                 all_nouns_features, self.nouns_np,
