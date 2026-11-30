@@ -64,7 +64,9 @@ method_args:
       source_min_top1_probability: 0.50
       source_min_samples: 3
       source_min_fraction: 0.001
-      unknown_similarity: 0.30
+      unknown_entropy_temperature: 0.02
+      unknown_entropy_threshold: 0.30
+      unknown_image_weight: 0.50
       votes_per_image: 5
       candidate_pool: 150
       min_wordnet_depth: 5

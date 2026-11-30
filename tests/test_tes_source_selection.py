@@ -9,7 +9,9 @@ import numpy as np
 import torch
 
 from easydict import EasyDict
-from sapphire.train.tes_semantic_search import select_source_centers, tes_semantic_search
+from sapphire.train.tes_semantic_search import (
+    select_source_centers, select_unknown_voters, tes_semantic_search,
+)
 
 
 class TestTesSourceSelection(unittest.TestCase):
@@ -56,6 +58,31 @@ class TestTesSourceSelection(unittest.TestCase):
         self.assertEqual(report['valid_top1_votes'], [2, 2])
         self.assertEqual(retained.tolist(), [False, True])
 
+    def test_unknown_voting_uses_fused_entropy_over_retained_sources(self):
+        sources = torch.eye(2)
+        images = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+        pseudo = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        cfg = {
+            'unknown_entropy_temperature': 0.02,
+            'unknown_entropy_threshold': 0.30,
+            'unknown_image_weight': 0.50,
+        }
+
+        unknown, report = select_unknown_voters(images, pseudo, sources, cfg)
+
+        self.assertEqual(unknown.tolist(), [False, True])
+        self.assertEqual(report['retained_source_count'], 2)
+        self.assertAlmostEqual(report['entropy']['max'], 1.0)
+        self.assertFalse(report['fallback_all_images'])
+
+    def test_unknown_voting_handles_fewer_than_two_source_centers(self):
+        images = torch.eye(2)
+        for sources in (torch.empty((0, 2)), torch.tensor([[1.0, 0.0]])):
+            unknown, report = select_unknown_voters(images, images, sources, {})
+            self.assertEqual(unknown.tolist(), [True, True])
+            self.assertTrue(report['fallback_all_images'])
+            self.assertIsNone(report['entropy'])
+
     def test_search_records_source_decisions_and_uses_them_for_unknown_voting(self):
         sources = torch.eye(3)
         pseudo = torch.nn.functional.normalize(torch.tensor(
@@ -69,7 +96,9 @@ class TestTesSourceSelection(unittest.TestCase):
             'source_min_top1_probability': 0.5,
             'source_min_samples': 1,
             'source_min_fraction': 0,
-            'unknown_similarity': 0.9,
+            'unknown_entropy_temperature': 0.02,
+            'unknown_entropy_threshold': 0.30,
+            'unknown_image_weight': 0.50,
             'votes_per_image': 1,
             'candidate_pool': 1,
             'feature_batch_size': 4,
@@ -95,6 +124,9 @@ class TestTesSourceSelection(unittest.TestCase):
                          [True, True, False])
         self.assertEqual([row['valid_top1_votes'] for row in report['source']],
                          [4, 3, 2])
+        self.assertEqual(report['unknown_samples'], 2)
+        self.assertEqual(report['unknown_selection']['retained_source_count'], 2)
+        self.assertEqual(report['candidate_pool'][0]['votes'], 2)
 
 
 if __name__ == '__main__':

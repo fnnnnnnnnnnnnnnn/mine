@@ -136,13 +136,54 @@ def select_source_centers(pseudo_features, source_features, class_weights, cfg):
 
 
 @torch.no_grad()
+def select_unknown_voters(image_features, pseudo_features, retained_sources, cfg):
+    """Select uncertain target images by entropy over retained source centers."""
+    temperature = float(cfg.get('unknown_entropy_temperature', 0.02))
+    threshold = float(cfg.get('unknown_entropy_threshold', 0.30))
+    image_weight = float(cfg.get('unknown_image_weight', 0.5))
+    if (not math.isfinite(temperature) or temperature <= 0
+            or not math.isfinite(threshold) or not 0 <= threshold <= 1
+            or not math.isfinite(image_weight) or not 0 <= image_weight <= 1):
+        raise ValueError("Invalid TES unknown voting configuration")
+
+    num_sources = retained_sources.shape[0]
+    if num_sources < 2:
+        # log(M) is zero for M=1; without a source center there is no
+        # distribution either. Keep all images eligible for noun voting.
+        unknown = torch.ones(image_features.shape[0], dtype=torch.bool,
+                             device=image_features.device)
+        entropy_summary = None
+    else:
+        similarities = (image_weight * (image_features @ retained_sources.T)
+                        + (1 - image_weight) * (pseudo_features @ retained_sources.T))
+        probabilities = F.softmax(similarities / temperature, dim=1)
+        entropy = -(probabilities * probabilities.clamp_min(1e-12).log()).sum(dim=1)
+        entropy = (entropy / math.log(num_sources)).clamp(0, 1)
+        unknown = entropy >= threshold
+        entropy_summary = {
+            'min': float(entropy.min()),
+            'mean': float(entropy.mean()),
+            'max': float(entropy.max()),
+        }
+
+    return unknown, {
+        'temperature': temperature,
+        'normalized_entropy_threshold': threshold,
+        'image_weight': image_weight,
+        'pseudo_weight': 1 - image_weight,
+        'retained_source_count': num_sources,
+        'entropy': entropy_summary,
+        'fallback_all_images': num_sources < 2,
+    }
+
+
+@torch.no_grad()
 def tes_semantic_search(image_features, pseudo_features, source_features,
                         source_names, noun_features, nouns, cfg, lambda_dict,
                         metric_temp, log_dir, *, source_transferability):
     """Vote, prune, and make one greedy pass over the candidate switch vector."""
     if (cfg.votes_per_image < 1 or cfg.candidate_pool < 1 or cfg.feature_batch_size < 1
             or cfg.max_metric_samples < 1 or not 0 <= cfg.pseudo_metric_weight <= 1
-            or not -1 <= cfg.unknown_similarity <= 1
             or not -1 <= cfg.text_nms_similarity <= 1
             or cfg.source_min_samples < 0 or not 0 <= cfg.source_min_fraction <= 1
             or cfg.min_wordnet_depth < 0 or metric_temp <= 0):
@@ -161,11 +202,8 @@ def tes_semantic_search(image_features, pseudo_features, source_features,
     source_retained, source_selection = select_source_centers(
         pseudo_features, source_features, source_transferability, cfg)
     retained_sources = source_features[source_retained]
-    if retained_sources.numel():
-        unknown = (pseudo_features @ retained_sources.T).max(dim=1).values < cfg.unknown_similarity
-    else:
-        unknown = torch.ones(image_features.shape[0], dtype=torch.bool,
-                             device=image_features.device)
+    unknown, unknown_selection = select_unknown_voters(
+        image_features, pseudo_features, retained_sources, cfg)
 
     # Each unknown target pseudo text casts votes for its nearest WordNet nouns.
     votes = torch.zeros(noun_features.shape[0], device=image_features.device)
@@ -231,6 +269,7 @@ def tes_semantic_search(image_features, pseudo_features, source_features,
                     'retained': bool(source_retained[i])}
                    for i, name in enumerate(source_names)],
         'unknown_samples': int(unknown.sum()),
+        'unknown_selection': unknown_selection,
         'candidate_pool': [{'name': str(nouns[i]), 'votes': int(votes[i]),
                             'similarity_sum': float(affinity[i])} for i in pool],
         'pruned_candidates': candidate_names,
