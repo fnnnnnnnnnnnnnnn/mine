@@ -1,0 +1,101 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import json
+import numpy as np
+
+import torch
+
+from easydict import EasyDict
+from sapphire.train.tes_semantic_search import select_source_centers, tes_semantic_search
+
+
+class TestTesSourceSelection(unittest.TestCase):
+    def test_top1_votes_do_not_count_one_image_for_every_similar_class(self):
+        sources = torch.eye(3)
+        images = torch.tensor(
+            [[1.0, 0.7, 0.7]] * 4
+            + [[0.7, 1.0, 0.7]] * 3
+            + [[0.7, 0.7, 1.0]] * 2
+            + [[1.0, 1.0, 1.0]]
+        )
+        images = torch.nn.functional.normalize(images, dim=1)
+        cfg = {
+            'source_softmax_temperature': 0.02,
+            'source_max_normalized_entropy': 0.6,
+            'source_min_top1_probability': 0.5,
+            'source_min_samples': 1,
+            'source_min_fraction': 0,
+        }
+
+        retained, report = select_source_centers(
+            images, sources, torch.tensor([0.9, 0.75, 0.1]), cfg)
+
+        self.assertEqual(report['valid_top1_votes'], [4, 3, 2])
+        self.assertEqual(report['valid_images'], 9)
+        self.assertEqual(report['total_votes'], 9)
+        self.assertEqual(retained.tolist(), [True, True, False])
+
+    def test_transferability_breaks_equal_vote_counts(self):
+        sources = torch.eye(2)
+        images = torch.tensor([[1.0, 0.0], [1.0, 0.0],
+                               [0.0, 1.0], [0.0, 1.0]])
+        cfg = {
+            'source_softmax_temperature': 0.02,
+            'source_max_normalized_entropy': 0.6,
+            'source_min_top1_probability': 0.5,
+            'source_min_samples': 1,
+            'source_min_fraction': 0,
+        }
+
+        retained, report = select_source_centers(
+            images, sources, torch.tensor([0.1, 0.9]), cfg)
+
+        self.assertEqual(report['valid_top1_votes'], [2, 2])
+        self.assertEqual(retained.tolist(), [False, True])
+
+    def test_search_records_source_decisions_and_uses_them_for_unknown_voting(self):
+        sources = torch.eye(3)
+        pseudo = torch.nn.functional.normalize(torch.tensor(
+            [[1.0, 0.7, 0.7]] * 4
+            + [[0.7, 1.0, 0.7]] * 3
+            + [[0.7, 0.7, 1.0]] * 2), dim=1)
+        nouns = torch.nn.functional.normalize(torch.tensor([[0.0, 0.0, 1.0]]), dim=1)
+        cfg = EasyDict({
+            'source_softmax_temperature': 0.02,
+            'source_max_normalized_entropy': 0.6,
+            'source_min_top1_probability': 0.5,
+            'source_min_samples': 1,
+            'source_min_fraction': 0,
+            'unknown_similarity': 0.9,
+            'votes_per_image': 1,
+            'candidate_pool': 1,
+            'feature_batch_size': 4,
+            'min_wordnet_depth': 0,
+            'text_nms_similarity': 0.85,
+            'max_metric_samples': 9,
+            'pseudo_metric_weight': 0.5,
+        })
+        with TemporaryDirectory() as directory, patch(
+            'sapphire.train.tes_semantic_search.prune_wordnet_candidates',
+            return_value=[0],
+        ):
+            tes_semantic_search(
+                pseudo, pseudo, sources, ['a', 'b', 'c'], nouns,
+                np.array(['novel']), cfg,
+                {'loss_t_im_ent': 1.0, 'loss_t_im_div': 0.6},
+                metric_temp=0.01, log_dir=directory,
+                source_transferability=torch.tensor([0.9, 0.75, 0.1]),
+            )
+            report = json.loads(Path(directory, 'tes_semantic_search.json').read_text())
+        self.assertEqual(report['source_selection']['total_votes'], 9)
+        self.assertEqual([row['retained'] for row in report['source']],
+                         [True, True, False])
+        self.assertEqual([row['valid_top1_votes'] for row in report['source']],
+                         [4, 3, 2])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -74,13 +74,74 @@ def _score(logits, mask, loss_weights):
 
 
 @torch.no_grad()
+def select_source_centers(pseudo_features, source_features, class_weights, cfg):
+    """Give each confident target image one source vote, then split class scores."""
+    num_images, num_sources = pseudo_features.shape[0], source_features.shape[0]
+    if num_images == 0 or num_sources == 0:
+        raise ValueError("TES source selection requires target images and source classes")
+    if class_weights is None or class_weights.numel() != num_sources:
+        raise ValueError("TES checkpoint must contain one transferability weight per source class")
+    if not torch.isfinite(class_weights).all():
+        raise ValueError("TES transferability weights must be finite")
+
+    temperature = float(cfg.get('source_softmax_temperature', 0.02))
+    max_entropy = float(cfg.get('source_max_normalized_entropy', 0.6))
+    min_probability = float(cfg.get('source_min_top1_probability', 0.5))
+    if (temperature <= 0 or not 0 <= max_entropy <= 1
+            or not 0 <= min_probability <= 1):
+        raise ValueError("Invalid TES source voting configuration")
+
+    logits = pseudo_features @ source_features.T / temperature
+    probabilities = F.softmax(logits, dim=1)
+    top_probability, top_class = probabilities.max(dim=1)
+    if num_sources == 1:
+        normalized_entropy = torch.zeros_like(top_probability)
+    else:
+        normalized_entropy = -(probabilities * probabilities.clamp_min(1e-12).log()).sum(dim=1)
+        normalized_entropy /= math.log(num_sources)
+    valid = (normalized_entropy < max_entropy) | (top_probability >= min_probability)
+    top1_votes = torch.bincount(top_class, minlength=num_sources)
+    valid_votes = torch.bincount(top_class[valid], minlength=num_sources)
+    vote_rate = valid_votes.to(pseudo_features.dtype) / num_images
+    weights = class_weights.to(device=pseudo_features.device, dtype=pseudo_features.dtype)
+    scores = weights + vote_rate
+    score_threshold = scores.mean()
+    minimum_votes = max(int(cfg.get('source_min_samples', 0)),
+                        math.ceil(float(cfg.get('source_min_fraction', 0)) * num_images))
+    retained = (scores > score_threshold) & (valid_votes >= minimum_votes)
+    fallback = False
+    if not retained.any() and valid.any():
+        eligible = valid_votes > 0
+        best = scores.masked_fill(~eligible, -float('inf')).argmax()
+        retained[best] = True
+        fallback = True
+
+    return retained, {
+        'split_method': 'mean',
+        'temperature': temperature,
+        'max_normalized_entropy': max_entropy,
+        'min_top1_probability': min_probability,
+        'minimum_votes': minimum_votes,
+        'valid_images': int(valid.sum()),
+        'vote_rate_denominator': num_images,
+        'total_votes': int(valid_votes.sum()),
+        'score_threshold': float(score_threshold),
+        'fallback_to_best_source': fallback,
+        'top1_votes': top1_votes.cpu().tolist(),
+        'valid_top1_votes': valid_votes.cpu().tolist(),
+        'transferability_weights': weights.cpu().tolist(),
+        'vote_rates': vote_rate.cpu().tolist(),
+        'scores': scores.cpu().tolist(),
+    }
+
+
+@torch.no_grad()
 def tes_semantic_search(image_features, pseudo_features, source_features,
                         source_names, noun_features, nouns, cfg, lambda_dict,
-                        metric_temp, log_dir):
+                        metric_temp, log_dir, *, source_transferability):
     """Vote, prune, and make one greedy pass over the candidate switch vector."""
     if (cfg.votes_per_image < 1 or cfg.candidate_pool < 1 or cfg.feature_batch_size < 1
             or cfg.max_metric_samples < 1 or not 0 <= cfg.pseudo_metric_weight <= 1
-            or not -1 <= cfg.source_similarity <= 1
             or not -1 <= cfg.unknown_similarity <= 1
             or not -1 <= cfg.text_nms_similarity <= 1
             or cfg.source_min_samples < 0 or not 0 <= cfg.source_min_fraction <= 1
@@ -95,13 +156,10 @@ def tes_semantic_search(image_features, pseudo_features, source_features,
     if len(source_names) != source_features.shape[0] or len(nouns) != noun_features.shape[0]:
         raise ValueError("Semantic-center names and features are misaligned")
 
-    # Source centers remain in the pool. Only classes supported by enough target
-    # pseudo text features have r=1; no source-private ground truth is consulted.
-    similarities = pseudo_features @ source_features.T
-    source_hits = (similarities >= cfg.source_similarity).sum(dim=0)
-    minimum_hits = max(cfg.source_min_samples,
-                       math.ceil(cfg.source_min_fraction * image_features.shape[0]))
-    source_retained = source_hits >= minimum_hits
+    # Top-1 competition limits each image to one source vote. The confidence
+    # gate and TES transferability weights separate supported source classes.
+    source_retained, source_selection = select_source_centers(
+        pseudo_features, source_features, source_transferability, cfg)
     retained_sources = source_features[source_retained]
     if retained_sources.numel():
         unknown = (pseudo_features @ retained_sources.T).max(dim=1).values < cfg.unknown_similarity
@@ -162,7 +220,14 @@ def tes_semantic_search(image_features, pseudo_features, source_features,
             score = trial_score
 
     report = {
-        'source': [{'name': str(name), 'target_hits': int(source_hits[i]),
+        'source_selection': {key: value for key, value in source_selection.items()
+                             if not isinstance(value, list)},
+        'source': [{'name': str(name),
+                    'top1_votes': source_selection['top1_votes'][i],
+                    'valid_top1_votes': source_selection['valid_top1_votes'][i],
+                    'transferability_weight': source_selection['transferability_weights'][i],
+                    'vote_rate': source_selection['vote_rates'][i],
+                    'score': source_selection['scores'][i],
                     'retained': bool(source_retained[i])}
                    for i, name in enumerate(source_names)],
         'unknown_samples': int(unknown.sum()),

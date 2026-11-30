@@ -196,7 +196,7 @@ class TASC(TASCBase):
                 checkpoint = self.method_args.get('TES', {}).get('checkpoint')
             if checkpoint is None:
                 raise ValueError("TASC TES search requires TES.enabled or TES.checkpoint")
-            pseudo_text_features, _ = load_tes_features(
+            pseudo_text_features, tes_state = load_tes_features(
                 self, checkpoint, target_features,
                 batch_size=self.TASC.tes_search.feature_batch_size)
             (self.nouns_iter, self.S_iter, self.r_iter,
@@ -205,7 +205,8 @@ class TASC(TASCBase):
                 source_text_features, self.classnames_split['source'],
                 all_nouns_features, self.nouns_np,
                 self.TASC.tes_search, self.lambda_dict,
-                metric_temp=self.metric_temp, log_dir=self.info.log_dir)
+                metric_temp=self.metric_temp, log_dir=self.info.log_dir,
+                source_transferability=tes_state['class_weights'])
             return self._finish_discrete_optimization(target_features, target_gt_labels)
 
         ## Select better nouns by Greedy Search

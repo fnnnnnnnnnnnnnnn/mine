@@ -59,7 +59,9 @@ method_args:
     search_mode: tes
     tes_search:
       feature_batch_size: 128
-      source_similarity: 0.30
+      source_softmax_temperature: 0.02
+      source_max_normalized_entropy: 0.60
+      source_min_top1_probability: 0.50
       source_min_samples: 3
       source_min_fraction: 0.001
       unknown_similarity: 0.30
