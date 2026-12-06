@@ -95,10 +95,15 @@ class CLIPLoRABaseTrainer(ABC):
         
         # fix all params without lora params
         params_lora = []
+        freeze_text_lora = cfg.get('freeze_text_lora', False)
         for name, param in self.model.named_parameters():
             if "lora_" in name:
+                if freeze_text_lora and name.startswith('text_encoder.'):
+                    continue
                 param.requires_grad = True
                 params_lora.append(param)
+        if freeze_text_lora:
+            self.info.logger.info('Text LoRA frozen; optimizer has %d trainable LoRA tensors', len(params_lora))
 
         optim_global = optim.SGD(params_lora, 
                                  lr=cfg.backbone_lr,

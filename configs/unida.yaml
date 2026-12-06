@@ -29,6 +29,16 @@ method_args:
   loss_t_im_ent: 1.0
   loss_t_im_div: 0.6
 
+  # Optional source-supported local feature projection (FPL).
+  FPL:
+    enabled: true
+    shots_per_class: 2
+    patches_per_image: 32
+    batch_size: 8
+    ridge: 1.0
+    temperature: 0.05
+    fusion_weight: 0.5
+
   templates_sampling_rate: 1.0
   templates_type: ensemble
 

@@ -124,6 +124,16 @@ With `method_args.TASC.search_mode: tes`, TASC also uses that checkpoint during 
 
 For search with an existing TES checkpoint, set `TES.enabled: false` and `TES.checkpoint` to its path. The checkpoint must have the same ordered source classes as the current task. TASC's existing WordNet noun-feature cache and NLTK WordNet corpus remain required.
 
+Set `method_args.TASC.tes_search.unknown_center_selection: cycle` to select unknown noun centers by local support and cross-modal prototype agreement. Each entropy-selected target image assigns its Top-1 center among the retained source centers and pruned noun candidates using `cycle_image_weight` for the image feature and the remaining weight for TES. A noun needs at least `max(cycle_min_samples, ceil(cycle_min_fraction * N_target))` exclusive assignments. The mean image and mean TES features of those assignments are normalized separately; both prototypes must select the same noun as Top-1 among all retained sources and candidates, and both temperature-softmax entropies must be at most `cycle_max_normalized_entropy`. The surviving nouns join the retained sources for Stage 2 training. The per-noun support, prototype decisions and rejection reasons are recorded in `tes_semantic_search.json`. The OfficeHome CA example is `configs-reproduce/exp-re/officehome/OPDA/officehome_CA_10-5-50_tes_resume_seed2022_cycle.yaml`. Existing configurations without this selector continue to use the metric-based selector.
+
+**FPL spatial projection for TASC classification**
+
+`configs/unida.yaml` and `configs/officehome_CA_tes.yaml` enable `method_args.FPL`. TASC otherwise retains its previous behavior when the section is absent or `enabled: false`. TASC currently scores images with global CLIP features against text centers. This loses some patch-level evidence when two classes have similar global semantics. The optional FPL branch follows *Feature Projection Learning for Better Vision-Language Reasoning* (ICASSP 2026): it extracts the final ViT patch tokens (or ResNet layer4 cells), pools a small, deterministic set of labeled **source** images for each source class, solves a ridge projection for each class, and scores a target query by negative mean squared reconstruction error. TASC adds the temperature-scaled FPL log probability to its source-class logits. It rebuilds the support bank before every evaluation after LoRA updates. Source labels are used only for source supports; target ground-truth labels are never used for the bank or FPL scores.
+
+The implementation uses a fixed positive ridge value and a bounded number of patches/images to keep repeated evaluation practical. The paper learns the ridge and temperature from supervised few-shot labels and adds a projection orthogonality loss; those supervised steps are not used here because TASC has no labeled target classes. The unknown-class UniMS score still uses the original global logits, so the FPL branch specifically addresses known-class discrimination rather than claiming to solve unknown-class discovery. Tune `fusion_weight`, `temperature`, `ridge`, `shots_per_class`, and `patches_per_image` on a separate validation split. Compare `FPL.enabled: true` and `false` under the same seed; target test labels must only be used for reporting metrics.
+
+The Chinese design and verification plan is in [`FPL_TASC_修改方案.md`](FPL_TASC_修改方案.md).
+
 **Custom settings**
 
  1. Modify the configuration file `./configs/unida.yaml` to the task you want to reproduce.
@@ -164,6 +174,42 @@ For search with an existing TES checkpoint, set `TES.enabled: false` and `TES.ch
    ```shell
    python exp_scripts/get_results.py
    ```
+
+## Manifold-anchored UniDA-TES (OfficeHome AC)
+
+Use a fresh TES projector for this mode. It uses three pseudo tokens inside
+`a photo of a … .`, the TASC ensemble for source text distillation, and a
+WordNet anchor for every target image, including both training views.
+The anchor and candidate retrieval use column-centered cosine similarity.
+Stage 1 recalls up to 1,500 WordNet nouns from the visual/TES score and runs
+300 Adam steps on sigmoid gates for the WordNet noun candidates. The
+gate loss combines information maximization, sparsity, and a penalty for
+discarding the original matching probability mass. With those nouns fixed,
+source text centers use TASC's visual prototype entropy protection and
+retain-versus-drop IM comparison. Stage 2 uses cached TES
+features as a stopped-gradient teacher over the selected real text centers.
+
+```sh
+python train_sapphire.py --cfg configs-reproduce/exp-re/officehome/OPDA/officehome_AC_10-5-50_tes_manifold_seed2022.yaml --gpu 0 --seed 2022
+```
+
+The run writes `tes_manifold_anchors.json`, `tes_manifold_search.json`,
+`target_classnames.txt`, and `tes_manifold_pseudo.pt` to its output directory.
+Set `method_args.TESCICO.enabled: false` for a search-only ablation.
+
+## TAC candidate retrieval (OfficeHome AC)
+
+This variant takes the [TAC](https://proceedings.mlr.press/v235/li24aa.html)
+reverse noun assignment approach. It runs KMeans on normalized target CLIP
+features and lets each cluster propose its highest-confidence WordNet nouns.
+The original TASC search compares actual text centers within this smaller
+pool and applies its original source-center protection and IM objective.
+
+```sh
+python train_sapphire.py --cfg configs-reproduce/exp-re/officehome/OPDA/officehome_AC_10-5-50_tac_seed2022.yaml --gpu 0 --seed 2022
+```
+
+The run saves cluster proposals and the final vocabulary in `tac_search.json`.
 
 ## ✏️ Citing this work
 

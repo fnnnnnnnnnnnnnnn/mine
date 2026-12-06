@@ -22,6 +22,14 @@ config_file = os.path.join(dir_root, args.cfg)
 
 conf = yaml.load(open(config_file), Loader=yaml.FullLoader)
 conf = easydict.EasyDict(conf)
+configured_data_root = conf.dataset.get('data_root')
+if configured_data_root:
+    data_root = configured_data_root
+    if not os.path.isabs(data_root):
+        data_root = os.path.join(dir_root, data_root)
+    data_root = os.path.abspath(data_root)
+    if not os.path.isdir(data_root):
+        raise FileNotFoundError(f"Dataset root does not exist: {data_root}")
 
 devices = args.gpu if args.gpu is not None else conf.gpu
 os.environ["CUDA_VISIBLE_DEVICES"] = devices

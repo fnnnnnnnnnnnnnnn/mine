@@ -178,10 +178,96 @@ def select_unknown_voters(image_features, pseudo_features, retained_sources, cfg
 
 
 @torch.no_grad()
+def select_unknown_centers_cycle(image_features, pseudo_features, source_features,
+                                 candidate_features, cfg, total_images):
+    """Keep candidate nouns with enough Top-1 support and a matching prototype."""
+    image_weight = float(cfg.get('cycle_image_weight', 0.5))
+    temperature = float(cfg.get('cycle_temperature', 0.02))
+    max_entropy = float(cfg.get('cycle_max_normalized_entropy', 0.9))
+    min_samples = int(cfg.get('cycle_min_samples', 3))
+    min_fraction = float(cfg.get('cycle_min_fraction', 0.003))
+    if (not 0 <= image_weight <= 1 or not math.isfinite(image_weight)
+            or temperature <= 0 or not math.isfinite(temperature)
+            or not 0 <= max_entropy <= 1 or not math.isfinite(max_entropy)
+            or min_samples < 1 or not 0 <= min_fraction <= 1
+            or not math.isfinite(min_fraction) or total_images < 1):
+        raise ValueError("Invalid TES cycle selection configuration")
+    if image_features.shape != pseudo_features.shape:
+        raise ValueError("Cycle selection requires aligned image and TES features")
+
+    num_sources = source_features.shape[0]
+    num_candidates = candidate_features.shape[0]
+    minimum_support = max(min_samples, math.ceil(min_fraction * total_images))
+    retained = torch.zeros(num_candidates, dtype=torch.bool, device=image_features.device)
+    centers = torch.cat((source_features, candidate_features), dim=0)
+    supports = torch.zeros(num_candidates, dtype=torch.long, device=image_features.device)
+    rows = []
+    source_assignments = 0
+    if image_features.shape[0] and num_candidates:
+        fused = (image_weight * image_features
+                 + (1 - image_weight) * pseudo_features)
+        # Since each input feature and center is normalized, this dot product
+        # is the requested weighted average of the two cosine similarities.
+        winners = (fused @ centers.T).argmax(dim=1)
+        source_assignments = int((winners < num_sources).sum())
+        candidate_winners = winners[winners >= num_sources] - num_sources
+        supports = torch.bincount(candidate_winners, minlength=num_candidates)
+        for index in range(num_candidates):
+            support = int(supports[index])
+            row = {'support': support, 'visual_top1_index': None,
+                   'pseudo_top1_index': None, 'visual_entropy': None,
+                   'pseudo_entropy': None, 'reason': 'low_support'}
+            if support >= minimum_support:
+                members = winners == num_sources + index
+                visual = image_features[members].mean(dim=0)
+                pseudo = pseudo_features[members].mean(dim=0)
+                if float(visual.norm()) > 1e-12 and float(pseudo.norm()) > 1e-12:
+                    for label, prototype in (('visual', visual), ('pseudo', pseudo)):
+                        similarities = F.normalize(prototype, dim=0) @ centers.T
+                        row[f'{label}_top1_index'] = int(similarities.argmax())
+                        probabilities = F.softmax(similarities / temperature, dim=0)
+                        entropy = -(probabilities * probabilities.clamp_min(1e-12).log()).sum()
+                        if centers.shape[0] > 1:
+                            entropy /= math.log(centers.shape[0])
+                        row[f'{label}_entropy'] = float(entropy)
+                    if (row['visual_top1_index'] != num_sources + index
+                            or row['pseudo_top1_index'] != num_sources + index):
+                        row['reason'] = 'prototype_mismatch'
+                    elif (row['visual_entropy'] > max_entropy
+                          or row['pseudo_entropy'] > max_entropy):
+                        row['reason'] = 'high_prototype_entropy'
+                    else:
+                        retained[index] = True
+                        row['reason'] = 'retained'
+                else:
+                    row['reason'] = 'zero_prototype'
+            rows.append(row)
+    else:
+        rows = [{'support': 0, 'visual_top1_index': None,
+                 'pseudo_top1_index': None, 'visual_entropy': None,
+                 'pseudo_entropy': None, 'reason': 'low_support'}
+                for _ in range(num_candidates)]
+
+    return retained, {
+        'method': 'top1_cycle',
+        'image_weight': image_weight,
+        'pseudo_weight': 1 - image_weight,
+        'temperature': temperature,
+        'max_normalized_entropy': max_entropy,
+        'minimum_support': minimum_support,
+        'support_denominator': total_images,
+        'unknown_images': image_features.shape[0],
+        'source_assignments': source_assignments,
+        'candidate_assignments': int(supports.sum()),
+        'candidates': rows,
+    }
+
+
+@torch.no_grad()
 def tes_semantic_search(image_features, pseudo_features, source_features,
                         source_names, noun_features, nouns, cfg, lambda_dict,
                         metric_temp, log_dir, *, source_transferability):
-    """Vote, prune, and make one greedy pass over the candidate switch vector."""
+    """Vote, prune, and select target noun centers before Stage 2 training."""
     if (cfg.votes_per_image < 1 or cfg.candidate_pool < 1 or cfg.feature_batch_size < 1
             or cfg.max_metric_samples < 1 or not 0 <= cfg.pseudo_metric_weight <= 1
             or not -1 <= cfg.text_nms_similarity <= 1
@@ -229,33 +315,63 @@ def tes_semantic_search(image_features, pseudo_features, source_features,
     candidate_names = [str(nouns[index]) for index in selected]
     all_names = np.asarray([str(name) for name in source_names] + candidate_names, dtype=object)
     centers = torch.cat((source_features, noun_features[selected]), dim=0)
-    active = torch.cat((source_retained, torch.ones(len(selected), dtype=torch.bool,
-                                                  device=image_features.device)))
+    selection_method = cfg.get('unknown_center_selection', 'metric')
+    if selection_method == 'cycle':
+        candidate_active, center_selection = select_unknown_centers_cycle(
+            image_features[unknown], pseudo_features[unknown], retained_sources,
+            noun_features[selected], cfg, image_features.shape[0])
+        active = torch.cat((source_retained, candidate_active))
+        score = None
+    elif selection_method == 'metric':
+        active = torch.cat((source_retained, torch.ones(len(selected), dtype=torch.bool,
+                                                      device=image_features.device)))
+        subset_size = min(cfg.max_metric_samples, image_features.shape[0])
+        subset = torch.linspace(0, image_features.shape[0] - 1, subset_size,
+                                device=image_features.device).long()
+        image_logits = image_features[subset] @ centers.T / metric_temp
+        pseudo_logits = pseudo_features[subset] @ centers.T / metric_temp
+        alpha = cfg.pseudo_metric_weight
+        search_weights = dict(lambda_dict)
+        search_weights['loss_t_im_div'] = float(
+            cfg.get('diversity_weight', lambda_dict['loss_t_im_div']))
+
+        def joint_score(mask):
+            if int(mask.sum()) < 2:
+                return float('-inf')
+            return ((1 - alpha) * _score(image_logits, mask, search_weights) +
+                    alpha * _score(pseudo_logits, mask, search_weights))
+
+        score = joint_score(active)
+        for index in range(len(source_names), len(all_names)):
+            trial = active.clone()
+            trial[index] = False
+            trial_score = joint_score(trial)
+            if trial_score > score:
+                active = trial
+                score = trial_score
+        center_selection = {
+            'method': 'metric',
+            'scoring_images': subset_size,
+            'image_weight': 1 - alpha,
+            'pseudo_weight': alpha,
+            'diversity_weight': search_weights['loss_t_im_div'],
+        }
+    else:
+        raise ValueError(f"Unknown TES center selection method: {selection_method}")
     if not active.any():
         raise ValueError("TES search found no supported source or target semantic center")
-
-    # One pass over candidate r values using TASC's information-maximization loss.
-    subset_size = min(cfg.max_metric_samples, image_features.shape[0])
-    subset = torch.linspace(0, image_features.shape[0] - 1, subset_size,
-                            device=image_features.device).long()
-    image_logits = image_features[subset] @ centers.T / metric_temp
-    pseudo_logits = pseudo_features[subset] @ centers.T / metric_temp
-    alpha = cfg.pseudo_metric_weight
-
-    def joint_score(mask):
-        if int(mask.sum()) < 2:
-            return float('-inf')
-        return ((1 - alpha) * _score(image_logits, mask, lambda_dict) +
-                alpha * _score(pseudo_logits, mask, lambda_dict))
-
-    score = joint_score(active)
-    for index in range(len(source_names), len(all_names)):
-        trial = active.clone()
-        trial[index] = False
-        trial_score = joint_score(trial)
-        if trial_score > score:
-            active = trial
-            score = trial_score
+    if selection_method == 'cycle':
+        competition_names = ([str(source_names[index]) for index in range(len(source_names))
+                              if bool(source_retained[index])] + candidate_names)
+        center_selection['candidates'] = [
+            {**row,
+             'name': candidate_names[index],
+             'visual_top1_name': (None if row['visual_top1_index'] is None
+                                  else competition_names[row['visual_top1_index']]),
+             'pseudo_top1_name': (None if row['pseudo_top1_index'] is None
+                                  else competition_names[row['pseudo_top1_index']])}
+            for index, row in enumerate(center_selection['candidates'])
+        ]
 
     report = {
         'source_selection': {key: value for key, value in source_selection.items()
@@ -269,13 +385,14 @@ def tes_semantic_search(image_features, pseudo_features, source_features,
                     'retained': bool(source_retained[i])}
                    for i, name in enumerate(source_names)],
         'unknown_samples': int(unknown.sum()),
+        'unknown_center_selection': center_selection,
         'unknown_selection': unknown_selection,
         'candidate_pool': [{'name': str(nouns[i]), 'votes': int(votes[i]),
                             'similarity_sum': float(affinity[i])} for i in pool],
         'pruned_candidates': candidate_names,
         'r': active.cpu().tolist(),
         'selected_names': all_names[active.cpu().numpy()].tolist(),
-        'joint_score': score if math.isfinite(score) else None,
+        'joint_score': score if score is not None and math.isfinite(score) else None,
     }
     with open(os.path.join(log_dir, 'tes_semantic_search.json'), 'w') as file:
         json.dump(report, file, indent=2)
